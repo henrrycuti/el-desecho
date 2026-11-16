@@ -9,7 +9,8 @@ namespace ElDesecho {
 // - Adrenalina (R): cada dosis da unos segundos de carrera muy rapida.
 public sealed class PlayerTools : MonoBehaviour {
     public float batterySeconds = 6, rechargePerSecond = .6f, emptyLockout = 9;
-    public float antidoteRange = 8, antidoteStun = 6, antidoteCooldown = 18, doseSeconds = 7;
+    // antidoteStun: segundos quemandose en el suelo; luego tarda otros tantos en levantarse (10 s en total).
+    public float antidoteRange = 8, antidoteStun = 5, antidoteCooldown = 18, doseSeconds = 7;
 
     public static PlayerTools Current { get; private set; }
     public bool GogglesOn { get; private set; }

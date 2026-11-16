@@ -82,11 +82,74 @@ public sealed class CreatureBrain : MonoBehaviour {
         path.Clear();
     }
 
+    // El antidoto lo quema: "seconds" retorciendose y en el suelo, y otros tantos levantandose.
+    // Durante todo ese tiempo no oye ni puede atrapar.
     public void Stun(float seconds) {
         State = CreatureState.Stunned;
         stunUntil = Time.time + seconds;
+        recoverUntil = stunUntil + seconds;
         path.Clear();
         if (animator != null) animator.SetBool("Stunned", true);
+        Burn(seconds);
+    }
+
+    float recoverUntil;
+    static AudioClip hiss;
+    static Material smoke;
+
+    // Siseo de quemadura, humo que sale del cuerpo y un brillo verde mientras se quema.
+    void Burn(float seconds) {
+        if (hiss == null) hiss = Sounds.Noise("Quemadura", 1.6f, .35f);
+        voice.PlayOneShot(hiss, 1);
+        if (smoke == null) {
+            smoke = new Material(Shader.Find("Universal Render Pipeline/Particles/Unlit"));
+            smoke.SetFloat("_Surface", 1);
+            smoke.SetColor("_BaseColor", new Color(.75f, .85f, .75f, .35f));
+            smoke.renderQueue = 3000;
+            smoke.SetOverrideTag("RenderType", "Transparent");
+            smoke.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            smoke.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            smoke.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+            smoke.SetInt("_ZWrite", 0);
+        }
+        var g = new GameObject("Quemadura");
+        g.transform.SetParent(transform, false);
+        g.transform.localPosition = Vector3.up * 1.2f;
+        var ps = g.AddComponent<ParticleSystem>();
+        ps.Stop();
+        var main = ps.main;
+        main.duration = seconds;
+        main.loop = false;
+        main.startLifetime = 1.6f;
+        main.startSpeed = 1.2f;
+        main.startSize = new ParticleSystem.MinMaxCurve(.25f, .6f);
+        main.startColor = new Color(.7f, .9f, .7f, .45f);
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+        main.maxParticles = 80;
+        var emission = ps.emission;
+        emission.rateOverTime = 28;
+        var shape = ps.shape;
+        shape.shapeType = ParticleSystemShapeType.Box;
+        shape.scale = new Vector3(.8f, 1.6f, .6f);
+        var size = ps.sizeOverLifetime;
+        size.enabled = true;
+        size.size = new ParticleSystem.MinMaxCurve(1, AnimationCurve.Linear(0, .5f, 1, 2));
+        var color = ps.colorOverLifetime;
+        color.enabled = true;
+        var fade = new Gradient();
+        fade.SetKeys(new[] { new GradientColorKey(Color.white, 0), new GradientColorKey(Color.white, 1) },
+                     new[] { new GradientAlphaKey(.8f, 0), new GradientAlphaKey(0, 1) });
+        color.color = fade;
+        g.GetComponent<ParticleSystemRenderer>().sharedMaterial = smoke;
+        ps.Play();
+        var glow = g.AddComponent<Light>();
+        glow.type = LightType.Point;
+        glow.color = new Color(.4f, 1, .45f);
+        glow.range = 4;
+        glow.intensity = 2.5f;
+        glow.shadows = LightShadows.None;
+        Destroy(glow, seconds);
+        Destroy(g, seconds + 2);
     }
 
     // Control directo desde una secuencia: camina hacia un punto, sin escuchar.
@@ -167,10 +230,9 @@ public sealed class CreatureBrain : MonoBehaviour {
         float speed = 0;
         switch (State) {
             case CreatureState.Stunned:
-                if (Time.time >= stunUntil) {
-                    if (animator != null) animator.SetBool("Stunned", false);
-                    Release(CreatureState.Patrol);
-                }
+                // Primero en el suelo quemandose; despues la animacion de levantarse (Recover) y por fin vuelve a patrullar.
+                if (Time.time >= stunUntil && animator != null && animator.GetBool("Stunned")) animator.SetBool("Stunned", false);
+                if (Time.time >= recoverUntil) Release(CreatureState.Patrol);
                 break;
             case CreatureState.Scripted:
                 speed = chaseSpeed;
