@@ -18,8 +18,11 @@ public sealed class AlarmLights : MonoBehaviour {
         foreach (var l in lights) {
             if (l == null) continue;
             l.color = new Color(1, .08f, .05f);
-            l.intensity *= 1.1f;
-            if (l.GetComponent<FlickerLight>() == null) l.gameObject.AddComponent<FlickerLight>().depth = .75f;
+            if (l.TryGetComponent<FlickerLight>(out var flicker)) flicker.ScaleIntensity(1.1f);
+            else {
+                l.intensity *= 1.1f;
+                l.gameObject.AddComponent<FlickerLight>().depth = .75f;
+            }
         }
         foreach (var r in panels) if (r != null && alarmPanel != null) r.sharedMaterial = alarmPanel;
         if (alarmVolume != null) alarmVolume.weight = 1;
@@ -32,17 +35,26 @@ public sealed class AlarmLights : MonoBehaviour {
             beacon.type = LightType.Spot;
             beacon.spotAngle = 35;
             beacon.range = 12;
-            beacon.intensity = 6;
+            beacon.intensity = 6 * SceneLighting.EnvironmentScale;
             beacon.color = new Color(1, .05f, .02f);
             beacon.shadows = LightShadows.None;
             beacon.gameObject.AddComponent<Beacon>();
         }
-        RenderSettings.ambientLight = ambientAfter;
+        RenderSettings.ambientLight = SceneLighting.Dim(ambientAfter);
         RenderSettings.fogColor = fogAfter;
         var cam = Camera.main;
         if (cam != null) cam.backgroundColor = fogAfter;
         siren = gameObject.AddComponent<AudioSource>();
-        siren.clip = MakeSiren();
+        var clip = Resources.Load<AudioClip>("Audio/Next/FacilityFailureAlarm");
+        if (clip == null) {
+            Debug.LogWarning("No se encontró el audio de la alarma roja del laboratorio", this);
+            Destroy(siren);
+            siren = null;
+            return;
+        }
+        siren.playOnAwake = false;
+        siren.spatialBlend = 0f;
+        siren.clip = clip;
         siren.loop = true;
         siren.volume = .16f;
         siren.Play();
@@ -56,32 +68,6 @@ public sealed class AlarmLights : MonoBehaviour {
         if (siren != null) siren.volume = Mathf.Lerp(.16f, .06f, (Time.time - activatedAt) / 25);
     }
 
-    // Alarma de instalacion de dos tonos graves, apagada y con eco, como oida a traves de los muros.
-    static AudioClip MakeSiren() {
-        const int rate = 22050;
-        const float length = 2.4f;
-        int n = (int)(rate * length);
-        var data = new float[n];
-        // Dos tonos de 0,7 s separados por silencios cortos (re y la bemol graves).
-        var tones = new (float start, float freq)[] { (0, 293.7f), (1.2f, 207.7f) };
-        foreach (var (start, freq) in tones)
-            for (int i = 0; i < rate * .7f; i++) {
-                float t = i / (float)rate;
-                float env = Mathf.Clamp01(t / .04f) * Mathf.Clamp01((.7f - t) / .12f);
-                // Onda cuadrada suave: solo armonicos impares bajos (sin chillido agudo).
-                float s = Mathf.Sin(2 * Mathf.PI * freq * t) + Mathf.Sin(2 * Mathf.PI * freq * 3 * t) / 5 + Mathf.Sin(2 * Mathf.PI * freq * 5 * t) / 14;
-                data[(int)(start * rate) + i] += s * env * .5f;
-            }
-        // Eco que da sensacion de pasillos largos (se repite en bucle sin corte).
-        int delay = (int)(rate * .23f);
-        for (int pass = 0; pass < 2; pass++)
-            for (int i = 0; i < n; i++) data[i] += data[(i - delay + n) % n] * .35f;
-        float peak = .001f;
-        foreach (var s in data) peak = Mathf.Max(peak, Mathf.Abs(s));
-        for (int i = 0; i < n; i++) data[i] = data[i] / peak * .7f;
-        var clip = AudioClip.Create("Alarma", n, 1, rate, false);
-        clip.SetData(data, 0);
-        return clip;
-    }
+    void OnDisable() { if (siren != null) siren.Stop(); }
 }
 }
