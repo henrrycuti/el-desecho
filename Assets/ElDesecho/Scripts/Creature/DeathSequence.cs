@@ -12,6 +12,15 @@ public sealed class DeathSequence : MonoBehaviour {
     float started, shake;
     Vector3 headStart;
     bool bitten;
+    CaptureAvatar fallen;
+    Vector3 revealFrom, revealEnd, revealAim;
+    Quaternion revealRotation, creaturePose;
+    float revealAt;
+    Light revealFill;
+    Camera revealCamera;
+    float revealStartFov, revealEndFov;
+    Renderer[] hiddenViewModels;
+    const float RevealSeconds = 1.68f;
 
     public static void Play(CreatureBrain creature, FirstPersonController player) {
         if (player.GetComponent<DeathSequence>() != null) return;
@@ -40,7 +49,65 @@ public sealed class DeathSequence : MonoBehaviour {
         Hit(1.6f);
         Crunch();
         yield return new WaitForSeconds(.15f);
-        ChapterManager.Instance?.Caught(black: true);
+        if (!ChapterManager.TestMode && BeginReveal())
+            yield return new WaitForSeconds(RevealSeconds + .52f);
+        var manager = ChapterManager.Instance;
+        if (manager != null && !manager.TryFinishCaughtByCreature()) manager.Caught(black: true);
+    }
+
+    bool BeginReveal() {
+        var actor = player.transform;
+        var enemy = creature.transform;
+        var towardCreature = Vector3.ProjectOnPlane(enemy.position-actor.position,Vector3.up).normalized;
+        if (towardCreature.sqrMagnitude < .001f) towardCreature = actor.forward;
+        fallen = CaptureAvatar.Put(actor.position, towardCreature, actor, enemy);
+        if (!fallen) return false;
+
+        revealAt = Time.time;
+        revealFrom = player.head.position;
+        revealRotation = player.head.rotation;
+        revealCamera=player.head.GetComponentInChildren<Camera>();
+        revealStartFov=revealCamera ? revealCamera.fieldOfView : 68f;
+        revealEnd=fallen.FrameFullBody(revealCamera,towardCreature,actor,enemy,out revealAim,out revealEndFov);
+        // The FPS rig follows the camera and would otherwise cover the body in the wide shot.
+        hiddenViewModels=System.Array.FindAll(player.head.GetComponentsInChildren<Renderer>(true),r=>r.enabled);
+        foreach(var renderer in hiddenViewModels)renderer.enabled=false;
+        creaturePose = enemy.rotation;
+        var light = new GameObject("Luz breve de la captura");
+        light.transform.SetParent(player.head,false);
+        light.transform.localPosition = new Vector3(.1f,.1f,.4f);
+        revealFill = light.AddComponent<Light>();
+        revealFill.type = LightType.Point;
+        revealFill.color = new Color(.64f,.76f,.85f);
+        revealFill.range = 6f;
+        revealFill.intensity = 0;
+        revealFill.shadows = LightShadows.None;
+        return true;
+    }
+
+    void UpdateReveal() {
+        var t = Time.time-revealAt;
+        float u = Mathf.SmoothStep(0,1,Mathf.Clamp01(t/RevealSeconds));
+        var head = player.head;
+        var wanted = Vector3.Lerp(revealFrom,revealEnd,u);
+        if (u > .03f) wanted=CaptureAvatar.ConstrainCamera(revealAim,wanted,player.transform,creature.transform);
+        head.position = wanted;
+        if(revealCamera) revealCamera.fieldOfView=Mathf.Lerp(revealStartFov,revealEndFov,u);
+        var delta = revealAim-head.position;
+        if (delta.sqrMagnitude > .0001f)
+            head.rotation = Quaternion.Slerp(revealRotation,Quaternion.LookRotation(delta,Vector3.up),u);
+        revealFill.intensity = u * 2.6f;
+
+        // A small weight shift and curious tilt reuse the existing attack finish; no new damage or effects.
+        float turn = Mathf.Sin(Mathf.PI * Mathf.Clamp01((t-.3f)/1.38f));
+        creature.transform.rotation = creaturePose * Quaternion.Euler(-8*turn,5*turn,8*turn);
+    }
+
+    void OnDestroy() {
+        if(revealCamera) revealCamera.fieldOfView=revealStartFov;
+        if(hiddenViewModels!=null)foreach(var renderer in hiddenViewModels)if(renderer)renderer.enabled=true;
+        if (fallen) Destroy(fallen.gameObject);
+        if (revealFill) Destroy(revealFill.gameObject);
     }
 
     void Hit(float amount) {
@@ -51,6 +118,7 @@ public sealed class DeathSequence : MonoBehaviour {
     // La camara la mueve este script despues del controlador (LateUpdate), asi manda sobre el.
     void LateUpdate() {
         if (player == null || creature == null) return;
+        if (fallen) { UpdateReveal(); return; }
         float t = Time.time - started;
         var head = player.head;
         // 1) Te levanta y te echa hacia atras: la vista sube y se inclina.
