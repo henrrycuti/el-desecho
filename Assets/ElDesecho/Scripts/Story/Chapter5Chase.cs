@@ -10,7 +10,7 @@ public sealed class Chapter5Chase : MonoBehaviour {
     public Transform[] segmentStarts = new Transform[4];
     public Transform blockerAt, exitPoint, retreatTo;
     public EventMover door;
-    AudioSource music, effects;
+    AudioSource effects; ThreatMusic chaseMusic; float chasePitch=1f; bool segmentStarted;
     bool ending;
 
     void OnEnable() => StoryEvents.Raised += OnEvent;
@@ -20,16 +20,21 @@ public sealed class Chapter5Chase : MonoBehaviour {
         // Capa 9: criaturas. Capa 10: puentes sobre las zanjas (solo para criaturas). Capa 11: cables y tuberias bajas (solo para el jugador).
         Physics.IgnoreLayerCollision(0, 10, true);
         Physics.IgnoreLayerCollision(9, 11, true);
-        music = gameObject.AddComponent<AudioSource>();
-        music.clip = Sounds.Drums("Persecucion");
-        music.loop = true;
-        music.volume = .55f;
         effects = gameObject.AddComponent<AudioSource>();
     }
 
     void Start() {
         var manager = ChapterManager.Instance;
         if (manager != null && manager.PendingStep >= 1) OpenDoorNow();
+        if (exitPoint && retreatTo) {
+            var along = retreatTo.position-exitPoint.position;
+            along.y = 0;
+            if (along.sqrMagnitude > 1f) {
+                along.Normalize();
+                var across = Vector3.Cross(Vector3.up, along);
+                EndingSpill.Place(exitPoint.position + along * 4.1f + across * 1.45f);
+            }
+        }
     }
 
     void OpenDoorNow() {
@@ -46,8 +51,7 @@ public sealed class Chapter5Chase : MonoBehaviour {
             case "puerta":
                 effects.PlayOneShot(Sounds.Screech("Chirrido", 2.5f), .8f);
                 player?.Shake(.8f);
-                Equipment.AdrenalineDoses = Mathf.Max(Equipment.AdrenalineDoses, 2);
-                say?.Say("El mecanismo chirrio con fuerza. El sonido viajo por los tuneles y desperto a las criaturas.");
+                say?.Say("El mecanismo chirrió. Lo oí por todo el túnel. Creo que las desperté.");
                 break;
             case "tramo-1": StartSegment(0, 1f, 3); break;
             case "tramo-2": StartSegment(1, 1.15f, 1); break;
@@ -56,7 +60,7 @@ public sealed class Chapter5Chase : MonoBehaviour {
             case "bloqueo":
                 blocker.Hunting = true;
                 blocker.Ambush(blockerAt.position, player.transform.position);
-                say?.Say("¡Otra masa le cierra el paso! El antidoto (Q) puede detenerla.");
+                say?.Say("¡Otra masa me corta el paso! El antídoto (Q) puede detenerla.");
                 break;
             case "salida":
                 if (!ending) StartCoroutine(Ending());
@@ -65,8 +69,8 @@ public sealed class Chapter5Chase : MonoBehaviour {
     }
 
     void StartSegment(int index, float pitch, float delay) {
-        if (!music.isPlaying) music.Play();
-        music.pitch = pitch;
+        if(!chaseMusic) chaseMusic=FindAnyObjectByType<ThreatMusic>();
+        segmentStarted=true; chasePitch=pitch; chaseMusic?.ScriptedPursuit(pitch);
         StartCoroutine(Release(index, delay));
     }
 
@@ -79,7 +83,7 @@ public sealed class Chapter5Chase : MonoBehaviour {
 
     void Update() {
         var player = FirstPersonController.Current;
-        if (music.isPlaying && !ending && player != null && Random.value < Time.deltaTime * .8f) player.Shake(.12f * music.pitch);
+        if (segmentStarted && !ending && player != null && Random.value < Time.deltaTime * .8f) player.Shake(.12f * chasePitch);
     }
 
     IEnumerator Ending() {
@@ -88,16 +92,17 @@ public sealed class Chapter5Chase : MonoBehaviour {
         var say = ObjectiveManager.Instance;
         player.InputLocked = true;
         hunter.Hunting = false;
-        say.Say("Detras de la compuerta brillaba la luz del amanecer. Salio a la superficie justo cuando la criatura llegaba.");
+        say.Say("Veo la luz del amanecer al otro lado. Salgo justo antes de que me alcance.");
         if (hunter.State != CreatureState.Dormant) {
             hunter.Teleport(exitPoint.position + (retreatTo.position - exitPoint.position).normalized * 4);
             hunter.Script(retreatTo.position);
             player.LookAt(hunter.transform.position + Vector3.up * 1.5f);
         }
-        for (float v = music.volume; v > 0; v -= Time.deltaTime * .3f) { music.volume = v; yield return null; }
-        music.Stop();
-        say.Say("La luz del sol hizo que la masa retrocediera hacia la oscuridad. No podia seguirlo al exterior.");
+        chaseMusic?.EndScriptedPursuit();
+        yield return new WaitForSeconds(1.4f);
+        say.Say("La vi retroceder con la luz. No puede seguirme afuera.");
         yield return new WaitForSeconds(5);
+        if (!ChapterManager.TestMode) EndingOutcome.Record(EndingOutcome.Decide(true, EndingOutcome.Contaminated));
         StoryEvents.Raise("final");
     }
 }
