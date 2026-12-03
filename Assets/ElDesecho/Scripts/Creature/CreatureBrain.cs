@@ -25,15 +25,105 @@ public sealed class CreatureBrain : MonoBehaviour {
 
     CharacterController body;
     Animator animator;
-    AudioSource voice, steps;
+    AudioSource voice, steps, warnVoice;
+    AudioClip warning;
     readonly List<Vector2Int> path = new();
     Vector3 target;
     float listenUntil, stunUntil, stepTimer, graceUntil;
     CellGrid grid;
 
+    // These offsets animate a renderer-only child pivot. The CharacterController,
+    // navigation root, attack range/damage and scripted camera remain untouched.
+    public const float AttackAccentDuration = .58f;
+    Transform attackVisualPivot;
+    float attackVisualStart = -1f, attackClearance;
+    readonly RaycastHit[] attackClearanceHits = new RaycastHit[12];
+
+    void SetUpAttackVisual() {
+        var visual = animator ? animator.transform : GetComponentInChildren<Renderer>(true)?.transform;
+        if (!visual || visual == transform) return;
+        while (visual.parent != transform) {
+            visual = visual.parent;
+            if (!visual) return;
+        }
+        if (visual.GetComponentInChildren<Collider>(true) || visual.GetComponentInChildren<Rigidbody>(true))
+            return; // Never offset a collider on an unfamiliar prefab.
+        int order = visual.GetSiblingIndex();
+        attackVisualPivot = new GameObject("Impulso visual del ataque").transform;
+        attackVisualPivot.SetParent(transform, false);
+        attackVisualPivot.SetSiblingIndex(order);
+        visual.SetParent(attackVisualPivot, false);
+    }
+
+    // Local position (meters) and Euler angle accent, then exact return to the authored pose.
+    public static void AttackAccentAt(float elapsed, out Vector3 position, out Vector3 euler) {
+        position = Vector3.zero;
+        euler = Vector3.zero;
+        if (elapsed <= 0f || elapsed >= AttackAccentDuration) return;
+        var windup = new Vector3(-.035f,-.050f,-.10f);
+        var hit = new Vector3(.055f,-.105f,.30f);
+        var recoil = new Vector3(.024f,-.046f,.13f);
+        var windupAngles = new Vector3(-9f,-3f,-5f);
+        var hitAngles = new Vector3(12f,4f,4f);
+        var recoilAngles = new Vector3(5f,1f,-2f);
+        if (elapsed < .115f) {
+            float t = Mathf.SmoothStep(0f,1f,elapsed/.115f);
+            position = windup*t;
+            euler = windupAngles*t;
+        } else if (elapsed < .245f) {
+            float t = (elapsed-.115f)/.130f;
+            t = 1f - Mathf.Pow(1f-t, 2f);
+            position = Vector3.Lerp(windup, hit, t);
+            euler = Vector3.Lerp(windupAngles, hitAngles, t);
+        } else if (elapsed < .365f) {
+            float t = Mathf.SmoothStep(0f,1f,(elapsed-.245f)/.12f);
+            position = Vector3.Lerp(hit, recoil, t);
+            euler = Vector3.Lerp(hitAngles, recoilAngles, t);
+        } else {
+            float t = 1f-Mathf.SmoothStep(0f,1f,(elapsed-.365f)/(AttackAccentDuration-.365f));
+            position = recoil*t;
+            euler = recoilAngles*t;
+        }
+    }
+
+    void PlayAttackAccent() {
+        if (!attackVisualPivot) return;
+        attackVisualStart = Time.time;
+        var center = transform.TransformPoint(body.center);
+        float size = Mathf.Max(.1f, Mathf.Abs(transform.lossyScale.z));
+        attackClearance = .30f;
+        int count = Physics.SphereCastNonAlloc(center, .10f * size, transform.forward, attackClearanceHits,
+            (.30f + body.radius) * size, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+        for (int i=0; i<count; i++) {
+            var hit = attackClearanceHits[i];
+            if (!hit.collider || hit.transform.IsChildOf(transform) || hit.collider.GetComponentInParent<FirstPersonController>() ||
+                hit.collider.GetComponentInParent<CreatureBrain>()) continue;
+            attackClearance = Mathf.Min(attackClearance, Mathf.Max(0f, hit.distance / size - body.radius));
+        }
+        if (count == attackClearanceHits.Length) attackClearance = 0f;
+    }
+
+    void LateUpdate() {
+        if (!attackVisualPivot || attackVisualStart < 0f) return;
+        float elapsed = Time.time - attackVisualStart;
+        if (elapsed >= AttackAccentDuration) { ResetAttackAccent(); return; }
+        AttackAccentAt(elapsed,out var position,out var euler);
+        position.z = Mathf.Min(position.z,attackClearance);
+        attackVisualPivot.localPosition = position;
+        attackVisualPivot.localRotation = Quaternion.Euler(euler);
+    }
+
+    void ResetAttackAccent() {
+        attackVisualStart = -1f;
+        if (!attackVisualPivot) return;
+        attackVisualPivot.localPosition = Vector3.zero;
+        attackVisualPivot.localRotation = Quaternion.identity;
+    }
+
     void Awake() {
         body = GetComponent<CharacterController>();
         animator = GetComponentInChildren<Animator>();
+        SetUpAttackVisual();
         voice = gameObject.AddComponent<AudioSource>();
         steps = gameObject.AddComponent<AudioSource>();
         foreach (var s in new[] { voice, steps }) {
@@ -48,7 +138,7 @@ public sealed class CreatureBrain : MonoBehaviour {
     }
 
     void OnEnable() => Noise.Heard += OnNoise;
-    void OnDisable() => Noise.Heard -= OnNoise;
+    void OnDisable() { Noise.Heard -= OnNoise; ResetAttackAccent(); }
 
     void Start() {
         grid = CellGrid.Instance;
@@ -63,7 +153,11 @@ public sealed class CreatureBrain : MonoBehaviour {
         State = dormant ? CreatureState.Dormant : CreatureState.Patrol;
         foreach (var r in GetComponentsInChildren<Renderer>()) r.enabled = !dormant;
         body.enabled = !dormant;
-        if (dormant) voice.Stop();
+        if (dormant) {
+            ResetAttackAccent();
+            voice.Stop();
+            if (warnVoice) warnVoice.Stop();
+        }
         else { if (voice.clip != null && !voice.isPlaying) voice.Play(); PickPatrol(); }
     }
 
@@ -87,19 +181,19 @@ public sealed class CreatureBrain : MonoBehaviour {
     public void Stun(float seconds) {
         State = CreatureState.Stunned;
         stunUntil = Time.time + seconds;
-        recoverUntil = stunUntil + seconds;
+        recoverUntil = stunUntil;
         path.Clear();
         if (animator != null) animator.SetBool("Stunned", true);
         Burn(seconds);
     }
 
-    float recoverUntil;
-    static AudioClip hiss;
+    float recoverUntil, distractedUntil;
+    static AudioClip hiss, investigationStep;
     static Material smoke;
 
     // Siseo de quemadura, humo que sale del cuerpo y un brillo verde mientras se quema.
     void Burn(float seconds) {
-        if (hiss == null) hiss = Sounds.Noise("Quemadura", 1.6f, .35f);
+        if (hiss == null) hiss = Resources.Load<AudioClip>("Audio/Next/AntidoteHiss") ?? Sounds.Noise("Quemadura", 1.6f, .35f);
         voice.PlayOneShot(hiss, 1);
         if (smoke == null) {
             smoke = new Material(Shader.Find("Universal Render Pipeline/Particles/Unlit"));
@@ -167,8 +261,29 @@ public sealed class CreatureBrain : MonoBehaviour {
     }
 
     public void PlayAttack() {
+        PlayAttackAccent();
         if (animator != null) animator.SetTrigger("Attack");
         if (attackClip != null) voice.PlayOneShot(attackClip, 1);
+    }
+
+    // Audio del encuentro, independiente del sistema de ruido que escucha la criatura.
+    public void PlayRevealSound() {
+        PlayEncounterSound(.93f);
+    }
+
+    void PlayEncounterSound(float volume) {
+        if (!warning) warning = Resources.Load<AudioClip>("Creature/MonstruoAparicion");
+        if (!warning) return;
+        if (!warnVoice) {
+            warnVoice = gameObject.AddComponent<AudioSource>();
+            warnVoice.playOnAwake = false;
+            warnVoice.spatialBlend = 1;
+            warnVoice.dopplerLevel = 0;
+            warnVoice.rolloffMode = AudioRolloffMode.Linear;
+            warnVoice.minDistance = 3;
+            warnVoice.maxDistance = 22;
+        }
+        warnVoice.PlayOneShot(warning, volume);
     }
 
     void OnNoise(Vector3 position, float radius) {
@@ -177,12 +292,15 @@ public sealed class CreatureBrain : MonoBehaviour {
         if (distance > radius) return;
         LastHeardAt = Time.time;
         // Piedra lanzada: si no esta persiguiendo, se gira de golpe hacia el ruido y va a olfatear alli.
-        if (Noise.Distraction && State != CreatureState.Chase) {
+        if (Noise.Distraction) {
+            distractedUntil = Time.time + 2.8f;
             // (el cuerpo gira solo al caminar hacia alli; el sobresalto de la cabeza lo da la animacion de alerta)
             if (animator != null) animator.SetTrigger("Alert");
             Investigate(position);
+            StoryEvents.Raise("piedra-distrajo");
             return;
         }
+        if (Time.time < distractedUntil && State == CreatureState.Investigate) return;
         if (distance < chaseHearing && radius >= 5 || State == CreatureState.Chase) StartChase(position);
         else Investigate(position);
     }
@@ -222,7 +340,7 @@ public sealed class CreatureBrain : MonoBehaviour {
     void Update() {
         if (State == CreatureState.Dormant) return;
         var hunted = FirstPersonController.Current;
-        if (Hunting && hunted != null && Time.time > huntRefresh && State is CreatureState.Patrol or CreatureState.Investigate or CreatureState.Chase) {
+        if (Hunting && hunted != null && Time.time > huntRefresh && Time.time >= distractedUntil && State is CreatureState.Patrol or CreatureState.Investigate or CreatureState.Chase) {
             huntRefresh = Time.time + .4f;
             if (State != CreatureState.Chase) StartChase(hunted.transform.position);
             else { LastHeardAt = Time.time; RouteTo(hunted.transform.position); }
@@ -231,7 +349,7 @@ public sealed class CreatureBrain : MonoBehaviour {
         switch (State) {
             case CreatureState.Stunned:
                 // Primero en el suelo quemandose; despues la animacion de levantarse (Recover) y por fin vuelve a patrullar.
-                if (Time.time >= stunUntil && animator != null && animator.GetBool("Stunned")) animator.SetBool("Stunned", false);
+                if (Time.time >= stunUntil - .6f && animator != null && animator.GetBool("Stunned")) animator.SetBool("Stunned", false);
                 if (Time.time >= recoverUntil) Release(CreatureState.Patrol);
                 break;
             case CreatureState.Scripted:
@@ -261,7 +379,13 @@ public sealed class CreatureBrain : MonoBehaviour {
         }
         if (speed > .05f) {
             stepTimer -= Time.deltaTime;
-            if (stepTimer <= 0 && stepClip != null) { steps.PlayOneShot(stepClip, speed > 3 ? .8f : .45f); stepTimer = speed > 3 ? .33f : .6f; }
+            if (stepTimer <= 0) {
+                if (!investigationStep && State == CreatureState.Investigate)
+                    investigationStep = Resources.Load<AudioClip>("Audio/Next/CreatureDistractedStep");
+                var cue = State == CreatureState.Investigate && investigationStep ? investigationStep : stepClip;
+                if (cue) steps.PlayOneShot(cue, speed > 3 ? .8f : .45f);
+                stepTimer = speed > 3 ? .33f : .6f;
+            }
         }
         CheckCatch();
     }
