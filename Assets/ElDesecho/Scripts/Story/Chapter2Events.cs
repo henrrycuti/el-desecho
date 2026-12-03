@@ -25,21 +25,20 @@ public sealed class Chapter2Events : MonoBehaviour {
             case "corto-final":
                 Equipment.ShortPathFailed = true;
                 if (shortMark != null) shortMark.SetActive(true);
-                say.Say("La puerta esta cerrada. El camino corto era una trampa.");
-                say.Say("Detras, algo respira.");
+                say.Say("No puedo abrir la puerta. El atajo era una trampa.");
+                say.Say("Oigo respirar a algo detrás de mí.");
                 creature.Ambush(ambushFrom.position, player.transform.position);
                 break;
             case "inundado-final":
                 Equipment.FloodPathFailed = true;
                 if (floodMark != null) floodMark.SetActive(true);
-                say.Say("El tunel se derrumbo. No hay paso por aqui.");
+                say.Say("El túnel se derrumbó. No puedo pasar por aquí.");
                 break;
             case "camino-largo":
-                say.Say("Este camino casi no aparece en el plano. Parece el menos seguro... pero sigue hacia el exterior.");
+                say.Say("Casi no veo este camino en el plano. No me da buena espina, pero va hacia afuera.");
                 break;
             case "adrenalina":
-                player.Boost(14);
-                say.Say("Se aplico la adrenalina. El pulso se le disparo.");
+                say.Say("Vi que algo se movió entre las cajas. Tengo que correr.");
                 creature.chaseSpeed = 4.6f;
                 creature.Ambush(chaseFrom.position, player.transform.position);
                 break;
