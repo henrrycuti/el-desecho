@@ -14,6 +14,12 @@ public sealed class FlickerLight : MonoBehaviour {
         seed = Random.value * 100;
     }
 
+    public void ScaleIntensity(float scale) {
+        if (lamp) baseIntensity *= scale;
+        var source = lamp ? lamp : GetComponent<Light>();
+        source.intensity *= scale;
+    }
+
     void Update() {
         float n = Mathf.PerlinNoise(seed, Time.time * speed);
         lamp.intensity = baseIntensity * (1 - depth + depth * (n > .3f ? n : 0));
