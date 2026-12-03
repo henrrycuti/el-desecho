@@ -213,7 +213,7 @@ public sealed class AutoPlaytest : MonoBehaviour {
 
     IEnumerator Chapter1() {
         yield return WaitScene("C1_Laboratorio");
-        if (!Equipment.Flashlight || !Equipment.Gps) { Fail("Al llegar al laboratorio deberia llevar linterna y GPS"); yield break; }
+        if (!Equipment.Flashlight || Equipment.Gps) { Fail("La linterna inicial falta o el GPS sigue activo"); yield break; }
         yield return Shot("04-laboratorio");
         var grid = CellGrid.Instance;
         yield return Travel(grid.Center(new Vector2Int(7, 8)));
@@ -232,6 +232,8 @@ public sealed class AutoPlaytest : MonoBehaviour {
         var creature = FindFirstObjectByType<CreatureBrain>();
         if (creature == null || creature.State == CreatureState.Dormant) { Fail("La criatura no esta activa tras el ataque"); yield break; }
         yield return new WaitForSeconds(5.5f);
+        // El antidoto/la secuencia puede dejarla aturdida 10 s (5 en el suelo + 5 levantandose): se espera a que se recupere.
+        for (float t = 0; t < 12 && creature.State == CreatureState.Stunned; t += Time.deltaTime) yield return null;
         float before = creature.LastHeardAt;
         Noise.Emit(creature.transform.position + Vector3.right * 2, 8, false);
         yield return null;
@@ -241,7 +243,7 @@ public sealed class AutoPlaytest : MonoBehaviour {
         yield return Use("linterna");
         if (!Equipment.Flashlight) { Fail("No se recupero la linterna"); yield break; }
         yield return Use("gps");
-        if (!Equipment.Gps) { Fail("No se recupero el GPS"); yield break; }
+        if (!Equipment.Goggles || Equipment.Gps) { Fail("No se entregaron los lentes sin GPS"); yield break; }
         yield return Use("salida");
     }
 
@@ -274,7 +276,7 @@ public sealed class AutoPlaytest : MonoBehaviour {
         yield return Travel(grid.Center(new Vector2Int(14, 9)));
         yield return WaitStep(2, 5);
         yield return Use("adrenalina");
-        if (FirstPersonController.Current.BoostLeft <= 0) { Fail("La adrenalina no hizo efecto"); yield break; }
+        if (Equipment.Adrenaline || FirstPersonController.Current.BoostLeft > 0) { Fail("La adrenalina se obtiene antes del capitulo 3"); yield break; }
         yield return Shot("11-persecucion");
         yield return Travel(grid.Center(grid.Find('Z')));
     }
@@ -288,6 +290,7 @@ public sealed class AutoPlaytest : MonoBehaviour {
         yield return WaitStep(1, 5);
         yield return Use("gafas");
         var tools = PlayerTools.Current;
+        if (!Equipment.Adrenaline || !tools.UseDose() || tools.UseDose()) { Fail("Adrenalina sin desbloqueo o enfriamiento invalido"); yield break; }
         if (!Equipment.Goggles || !tools.ToggleGoggles() || !tools.GogglesOn) { Fail("Las gafas no se activan"); yield break; }
         yield return new WaitForSeconds(.6f);
         yield return Shot("13-gafas");
@@ -296,22 +299,14 @@ public sealed class AutoPlaytest : MonoBehaviour {
         yield return Use("cuerpo");
         yield return SkipDialogue();
         yield return WaitStep(4, 10);
-        if (!Equipment.Key || !Equipment.Antidote) { Fail("El cuerpo no dio la llave y el antidoto"); yield break; }
-        var player = FirstPersonController.Current;
-        var small = FindFirstObjectByType<CreatureBrain>();
-        small.Teleport(player.transform.position + player.transform.forward * 3);
-        yield return null;
-        bool used = tools.UseAntidote();
-        bool stunned = false;
-        foreach (var c in FindObjectsByType<CreatureBrain>(FindObjectsSortMode.None)) stunned |= c.State == CreatureState.Stunned;
-        if (!used || !stunned) { Fail("El antidoto no detuvo a la criatura (usado " + used + ")"); yield break; }
-        Debug.Log("ELDESECHO_PRUEBA: el antidoto detuvo a una criatura");
-        yield return Shot("14-antidoto");
+        if (!Equipment.Key || Equipment.Antidote) { Fail("La llave no se obtuvo o el antidoto se obtuvo demasiado pronto"); yield break; }
         yield return Use("puerta-reforzada");
     }
 
     IEnumerator Chapter4() {
         yield return WaitScene("C4_PuertaSalida");
+        yield return Use("antidoto-recogido");
+        if (!Equipment.Antidote) { Fail("No se obtuvo el antidoto en el capitulo 4"); yield break; }
         yield return Shot("15-sector-inundado");
         var grid = CellGrid.Instance;
         yield return Travel(grid.Center(new Vector2Int(19, 5)));
@@ -336,7 +331,7 @@ public sealed class AutoPlaytest : MonoBehaviour {
         yield return WaitScene("C5_LuzDelDia");
         yield return Shot("18-puerta-pesada");
         yield return Use("puerta");
-        if (Equipment.AdrenalineDoses < 2) { Fail("No hay dosis de adrenalina"); yield break; }
+        if (!Equipment.Adrenaline) { Fail("No se conservo la adrenalina"); yield break; }
         var grid = CellGrid.Instance;
         yield return Travel(grid.Center(new Vector2Int(11, 1)));
         yield return Shot("19-persecucion");
