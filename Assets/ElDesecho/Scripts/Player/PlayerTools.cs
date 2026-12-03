@@ -8,22 +8,29 @@ namespace ElDesecho {
 // - Antidoto (Q): detiene a la criatura mas cercana delante del jugador; el frasco tarda en volver a estar listo.
 // - Adrenalina (R): cada dosis da unos segundos de carrera muy rapida.
 public sealed class PlayerTools : MonoBehaviour {
-    public float batterySeconds = 6, rechargePerSecond = .6f, emptyLockout = 9;
+    public float batterySeconds = 6;
+    public const float PowerCooldownSeconds = 3f;
     // antidoteStun: segundos quemandose en el suelo; luego tarda otros tantos en levantarse (10 s en total).
-    public float antidoteRange = 8, antidoteStun = 5, antidoteCooldown = 18, doseSeconds = 7;
+    public float antidoteRange = 8, doseSeconds = 7;
+    public const float AntidoteStunSeconds = 5f;
 
     public static PlayerTools Current { get; private set; }
     public bool GogglesOn { get; private set; }
     public float Battery { get; private set; }
     public bool Recharging => Time.time < lockedUntil;
     public float AntidoteReadyIn => Mathf.Max(0, antidoteReady - Time.time);
+    public float AntidoteEffectIn => Mathf.Max(0, AntidoteReadyIn - PowerCooldownSeconds);
 
-    float lockedUntil, antidoteReady;
+    public float GogglesReadyIn => Mathf.Max(0, lockedUntil - Time.time);
+    public float AdrenalineCooldownIn => Mathf.Max(0, adrenalineReady - Time.time - Mathf.Max(0, player.BoostLeft));
+    float lockedUntil, antidoteReady, adrenalineReady;
     FirstPersonController player;
+    Light nightLamp; NightRouteLights nightRoute;
+    static AudioClip gogglesClick;
 
     void Awake() {
         Current = this;
-        player = GetComponent<FirstPersonController>();
+        player = GetComponent<FirstPersonController>(); nightRoute=gameObject.AddComponent<NightRouteLights>();
         Battery = batterySeconds;
     }
 
@@ -43,24 +50,42 @@ public sealed class PlayerTools : MonoBehaviour {
             ShowArc(aiming);
             if (kb != null && kb.tKey.wasReleasedThisFrame || human && touch.StonePressed) ThrowStone();
         } else ShowArc(false);
+        if (nightLamp) nightLamp.enabled = GogglesOn;
         if (GogglesOn) {
             Battery -= Time.deltaTime;
             if (Battery <= 0) {
                 Battery = 0;
                 GogglesOn = false;
-                lockedUntil = Time.time + emptyLockout;
+                lockedUntil = Time.time + PowerCooldownSeconds;
                 ObjectiveManager.Instance?.Say("La bateria de las gafas se agoto. Tardara en recargarse.");
             }
         } else if (!Recharging) {
-            Battery = Mathf.Min(batterySeconds, Battery + rechargePerSecond * Time.deltaTime);
+            Battery = batterySeconds;
         }
     }
 
+    void LateUpdate(){if(nightRoute)nightRoute.Trace(player,ObjectiveManager.Instance,GogglesOn && !Equipment.Gps);}
     public bool ToggleGoggles() {
         if (!Equipment.Goggles) return false;
-        if (GogglesOn) { GogglesOn = false; return true; }
+        if (GogglesOn) {
+            GogglesOn = false;
+            lockedUntil = Time.time + PowerCooldownSeconds;
+            return true;
+        }
         if (Recharging || Battery < .5f) return false;
         GogglesOn = true;
+        if (!nightLamp && player.head) {
+            var lightObject = new GameObject("Vision nocturna local");
+            lightObject.transform.SetParent(player.head, false);
+            nightLamp = lightObject.AddComponent<Light>();
+            nightLamp.type = LightType.Point;
+            nightLamp.color = new Color(.55f, .88f, .69f);
+            nightLamp.range = 12;
+            nightLamp.intensity = 1.8f;
+            nightLamp.shadows = LightShadows.None;
+        }
+        if (!gogglesClick) gogglesClick = Resources.Load<AudioClip>("Audio/Next/GogglesClick");
+        if (gogglesClick) AudioSource.PlayClipAtPoint(gogglesClick, transform.position,.45f);
         StoryEvents.Raise("gafas-usadas");
         return true;
     }
@@ -75,6 +100,7 @@ public sealed class PlayerTools : MonoBehaviour {
             to.y = 0;
             if (to.magnitude > bestDistance) continue;
             if (to.magnitude > 2 && Vector3.Dot(to.normalized, transform.forward) < .3f) continue;
+            if (!HasClearAntidoteTarget(c)) continue;
             best = c;
             bestDistance = to.magnitude;
         }
@@ -82,8 +108,9 @@ public sealed class PlayerTools : MonoBehaviour {
             ObjectiveManager.Instance?.Say("No hay ninguna criatura lo bastante cerca para el antidoto.");
             return false;
         }
-        best.Stun(antidoteStun);
-        antidoteReady = Time.time + antidoteCooldown;
+        best.Stun(AntidoteStunSeconds);
+        AntidoteImpactFx.Play(best, player.head ? player.head.position : transform.position + Vector3.up * 1.2f);
+        antidoteReady = Time.time + AntidoteStunSeconds + PowerCooldownSeconds;
         Hud.Flash();
         ObjectiveManager.Instance?.Say("El antidoto la detuvo. No durara mucho.");
         StoryEvents.Raise("antidoto-usado");
@@ -100,18 +127,17 @@ public sealed class PlayerTools : MonoBehaviour {
     public bool ThrowStone() {
         if (Equipment.Stones <= 0) return false;
         Equipment.Stones--;
-        var stone = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-        stone.name = "Piedra lanzada";
+        var stone = new GameObject("Piedra lanzada");
         stone.transform.position = ThrowOrigin;
-        stone.transform.localScale = new Vector3(.11f, .09f, .1f);
-        var r = stone.GetComponent<Renderer>();
-        r.material.color = new Color(.35f, .34f, .32f);
+        StoneVisual.Attach(stone.transform, Random.Range(0, 3), .14f, false);
+        var shape = stone.AddComponent<SphereCollider>();
+        shape.radius = .055f;
         var body = stone.AddComponent<Rigidbody>();
         body.mass = .4f;
         body.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
         body.linearVelocity = ThrowVelocity;
         body.angularVelocity = Random.insideUnitSphere * 10;
-        Physics.IgnoreCollision(stone.GetComponent<Collider>(), GetComponent<Collider>());
+        if (TryGetComponent<Collider>(out var owner)) Physics.IgnoreCollision(shape, owner);
         stone.AddComponent<ThrownStone>();
         return true;
     }
@@ -146,11 +172,25 @@ public sealed class PlayerTools : MonoBehaviour {
         arc.SetPositions(points.ToArray());
     }
 
+    bool HasClearAntidoteTarget(CreatureBrain enemy) {
+        Vector3 from=player.head ? player.head.position : transform.position+Vector3.up*1.2f;
+        Vector3 aim=enemy.transform.position+Vector3.up*.92f;
+        Vector3 ray=aim-from;
+        if(ray.sqrMagnitude<.045f)return true;
+        foreach(var hit in Physics.RaycastAll(from,ray.normalized,ray.magnitude,
+                     Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore)) {
+            if(hit.transform==transform||hit.transform.IsChildOf(transform)||
+               hit.transform==enemy.transform||hit.transform.IsChildOf(enemy.transform))continue;
+            return false;
+        }
+        return true;
+    }
+
     public bool UseDose() {
-        if (Equipment.AdrenalineDoses <= 0) return false;
-        Equipment.AdrenalineDoses--;
+        if (!Equipment.Adrenaline || Time.time < adrenalineReady) return false;
         player.Boost(doseSeconds);
-        ObjectiveManager.Instance?.Say("Adrenalina. Quedan " + Equipment.AdrenalineDoses + " dosis.");
+        adrenalineReady = Time.time + doseSeconds + PowerCooldownSeconds;
+        StoryEvents.Raise("adrenalina-usada");
         return true;
     }
 }

@@ -30,8 +30,15 @@ public sealed class Interactable : MonoBehaviour {
 
     public void Use() {
         if (!Available) return;
+        if (give=="pila" && !Equipment.RefillBattery(eventId)) return;
+        if (give=="piedra,piedra,piedra" && Equipment.Stones>=Equipment.MaxStones) return;
         used = true;
-        if (!string.IsNullOrEmpty(give)) foreach (var item in give.Split(',')) Equipment.Give(item.Trim());
+        ExplorationScore.BeginTask(!string.IsNullOrEmpty(sayOnUse));
+        if (!string.IsNullOrEmpty(give)) foreach (var raw in give.Split(',')) {
+            string item = raw.Trim();
+            Equipment.Give(item);
+            ChapterManager.Instance?.RememberToolPickup(item);
+        }
         if (photo) Hud.Flash();
         if (!string.IsNullOrEmpty(sayOnUse)) ObjectiveManager.Instance?.Say(sayOnUse);
         StoryEvents.Raise(eventId);
