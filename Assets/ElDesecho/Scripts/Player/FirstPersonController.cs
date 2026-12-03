@@ -19,6 +19,7 @@ public sealed class FirstPersonController : MonoBehaviour {
     public static FirstPersonController Current { get; private set; }
     public Interactable Focus { get; private set; }
     public bool Crouched { get; private set; }
+    public bool StandBlocked { get; private set; }
     public bool InputLocked { get; set; }
     public TouchControls Touch { get; private set; }
     public bool Hidden => hiding.Exists(h => h != null && (!h.needsCrouch || Crouched));
@@ -30,8 +31,13 @@ public sealed class FirstPersonController : MonoBehaviour {
     public Vector3? BotJumpAt { get; set; }
     public float jumpSpeed = 6f;
     public PlayerTools Tools { get; private set; }
+    public HeldEvidenceCamera EvidenceCamera { get; private set; }
+    MikeAlgerFirstPersonArms avatarArms;
+    public PortableGps GpsDevice { get; private set; }
 
     CharacterController body;
+    FlatFootstepsAudio footsteps;
+    readonly Collider[] standHits = new Collider[16];
     float pitch, verticalSpeed, bobPhase, stepTimer, trappedUntil, boostUntil, shake;
     Vector3? botTarget;
     readonly List<NoiseZone> zones = new();
@@ -42,12 +48,33 @@ public sealed class FirstPersonController : MonoBehaviour {
         body = GetComponent<CharacterController>();
         Touch = gameObject.AddComponent<TouchControls>();
         Tools = gameObject.AddComponent<PlayerTools>();
-        mouseSensitivity *= PlayerPrefs.GetFloat("eldesecho.sensibilidad", 1);
-        touchSensitivity *= PlayerPrefs.GetFloat("eldesecho.sensibilidad", 1);
+
     }
 
     void Start() {
-        if (flashlight != null) flashlight.enabled = flashlight.enabled && Equipment.Flashlight;
+        if (gameObject.scene.name == "C1_Laboratorio") {
+            EvidenceCamera = gameObject.AddComponent<HeldEvidenceCamera>();
+            EvidenceCamera.Install(this);
+        }
+        if(!ChapterManager.TestMode) {
+            footsteps=gameObject.AddComponent<FlatFootstepsAudio>();
+            footsteps.Configure();
+        }
+        if (flashlight != null) {
+            string scene = gameObject.scene.name;
+            if (scene.StartsWith("P0_") || scene.StartsWith("P1_") || scene.StartsWith("C")) {
+                flashlight.intensity *= 2.40f * 1.30f;
+                flashlight.range *= 1.35f;
+                if (flashlight.type == LightType.Spot)
+                    flashlight.innerSpotAngle = Mathf.Min(flashlight.spotAngle, flashlight.innerSpotAngle + 6f);
+            }
+            SetFlashlight(flashlight.enabled);
+            gameObject.AddComponent<HeldFlashlight3D>().Install(this);
+        }
+        avatarArms=gameObject.AddComponent<MikeAlgerFirstPersonArms>();
+        avatarArms.Install(this);
+        GpsDevice=gameObject.AddComponent<PortableGps>();
+        GpsDevice.Install(this);
     }
 
     void OnDestroy() { if (Current == this) Current = null; }
@@ -58,6 +85,7 @@ public sealed class FirstPersonController : MonoBehaviour {
         body.enabled = true;
         pitch = 0;
         verticalSpeed = 0;
+        StandBlocked = false;
     }
 
     // Usado por la prueba automatica: camina hacia un punto con el mismo cuerpo fisico del jugador.
@@ -78,7 +106,7 @@ public sealed class FirstPersonController : MonoBehaviour {
         return true;
     }
 
-    public void SetFlashlight(bool on) { if (flashlight != null) flashlight.enabled = on && Equipment.Flashlight; }
+    public void SetFlashlight(bool on) { if (flashlight != null) flashlight.enabled = on && Equipment.Flashlight && Equipment.FlashlightCharge > 0; }
     public void Trap(float seconds) { trappedUntil = Time.time + seconds; Shake(.6f); }
     public void Boost(float seconds) => boostUntil = Time.time + seconds;
     public void Shake(float amount) => shake = Mathf.Max(shake, amount);
@@ -110,12 +138,12 @@ public sealed class FirstPersonController : MonoBehaviour {
                 jump = kb.spaceKey.wasPressedThisFrame;
             }
             if (mouse != null && Cursor.lockState == CursorLockMode.Locked) {
-                look = mouse.delta.ReadValue() * mouseSensitivity;
+                look = mouse.delta.ReadValue() * (mouseSensitivity * GameAccess.Sensitivity);
                 interact |= mouse.leftButton.wasPressedThisFrame;
             }
             if (TouchControls.Enabled && !ChapterManager.TestMode) {
                 move += Touch.Move;
-                look += Touch.Look * touchSensitivity;
+                look += Touch.Look * (touchSensitivity * GameAccess.Sensitivity);
                 run |= Touch.RunHeld;
                 crouch |= Touch.CrouchHeld;
                 interact |= Touch.InteractPressed;
@@ -148,23 +176,30 @@ public sealed class FirstPersonController : MonoBehaviour {
         foreach (var z in zones) if (z != null) { zoneSpeed = Mathf.Min(zoneSpeed, z.speedMultiplier); zoneNoise = Mathf.Max(zoneNoise, z.noiseMultiplier); }
         bool boosted = Time.time < boostUntil;
         bool running = run && !Crouched;
-        float speed = (Crouched ? crouchSpeed : running ? (boosted ? adrenalineSpeed : runSpeed) : boosted ? runSpeed : walkSpeed) * zoneSpeed;
+        float speed = (Crouched ? crouchSpeed : running ? (boosted ? adrenalineSpeed : runSpeed) : walkSpeed) * zoneSpeed;
         var direction = Vector3.ClampMagnitude(transform.TransformDirection(new Vector3(move.x, 0, move.y)), 1);
         if (jump && body.isGrounded && !Crouched) {
             verticalSpeed = jumpSpeed;
             Noise.Emit(transform.position, 8 * zoneNoise);
         } else verticalSpeed = body.isGrounded && verticalSpeed <= 0 ? -2 : verticalSpeed - gravity * Time.deltaTime;
         body.Move((direction * speed + Vector3.up * verticalSpeed) * Time.deltaTime);
+        var velocity=body.velocity;
+        bool actualSteps=body.isGrounded && direction.sqrMagnitude>.018f && velocity.x*velocity.x+velocity.z*velocity.z>.018f;
+        bool flooded=zones.Exists(z=>z && !string.IsNullOrEmpty(z.label) && z.label.StartsWith("Agua", System.StringComparison.OrdinalIgnoreCase));
+        var surface=actualSteps ? FlatFootstepsAudio.AtFeet(body,flooded) : FlatFootstepsAudio.Surface.None;
+        bool wetSteps=surface==FlatFootstepsAudio.Surface.Wet;
+        bool fastSteps = running;
+        if(footsteps) footsteps.Tick(surface, !locked && actualSteps && !Hidden, fastSteps, Crouched);
 
         // Pasos: cada paso emite ruido segun como se mueve el jugador.
         float moving = body.isGrounded ? direction.magnitude * speed : 0;
-        if (moving > .3f) {
+        if (moving > .3f && actualSteps) {
             stepTimer -= Time.deltaTime;
             if (stepTimer <= 0) {
-                stepTimer = Crouched ? .7f : running ? .32f : .5f;
-                float radius = (Crouched ? 2 : running ? 14 : 6) * zoneNoise;
-                if (Hidden) radius *= .1f;
+                stepTimer = Crouched ? .7f : fastSteps ? .32f : .5f;
+                float radius = FootstepNoiseRadius(Crouched,fastSteps,zoneNoise,wetSteps,Hidden);
                 Noise.Emit(transform.position, radius);
+                if (wetSteps) SewerWaterFx.Footstep(transform.position, fastSteps);
             }
         }
         Noise.Fade(Time.deltaTime);
@@ -177,16 +212,57 @@ public sealed class FirstPersonController : MonoBehaviour {
         head.localRotation = Quaternion.Euler(pitch + jitter.y * 40, jitter.x * 40, Mathf.Sin(bobPhase) * .4f * Mathf.Clamp01(moving));
 
         UpdateFocus();
-        if (light && flashlight != null && Equipment.Flashlight) flashlight.enabled = !flashlight.enabled;
+        if (EvidenceCamera) EvidenceCamera.UpdateAiming(locked);
+        if (light && flashlight != null) SetFlashlight(!flashlight.enabled);
+        if (!paused && !InputLocked && !dialogue && (ChapterManager.Instance == null || !ChapterManager.Instance.Busy))
+            Equipment.UseBatteries(Time.deltaTime, flashlight != null && flashlight.enabled,
+                GpsDevice && GpsDevice.DrawingPower);
+        if(!locked && GpsDevice && ((kb!=null && kb.vKey.wasPressedThisFrame) || (TouchControls.Enabled && Touch.GpsPressed)))
+            GpsDevice.Toggle();
+        if (flashlight != null && flashlight.enabled && (!Equipment.Flashlight || Equipment.FlashlightCharge <= 0))
+            SetFlashlight(false);
         if (interact && !dialogue) {
-            if (Focus != null) Focus.Use();
+            if (Focus != null) {
+                if (Focus.photo && EvidenceCamera && EvidenceCamera.Ready)
+                    EvidenceCamera.TryTakePhoto(Focus);
+                else {
+                    GpsDevice?.StowForInteraction();
+                    avatarArms?.Reach(Focus);
+                    Focus.Use();
+                }
+            }
+            // An evidence prop may stop the generic use ray before it reaches its own trigger.
+            else if (EvidenceCamera && EvidenceCamera.TryTakePhoto(null)) { }
             else if (objectives != null && objectives.Subtitle != null) objectives.Advance();
         }
     }
 
+    public static float FootstepNoiseRadius(bool crouched,bool running,float zoneNoise,bool wet,bool hidden) {
+        float surface = wet ? Mathf.Max(1.35f,zoneNoise) : zoneNoise;
+        return (crouched ? 2 : running ? 14 : 6) * surface * (hidden ? .1f : 1f);
+    }
+
     void SetCrouch(bool value) {
-        if (value == Crouched) return;
-        if (!value && Physics.SphereCast(transform.position + Vector3.up * crouchHeight * .5f, body.radius * .9f, Vector3.up, out _, standHeight - crouchHeight * .5f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) return;
+        if (value == Crouched) {
+            if (!value) StandBlocked = false;
+            return;
+        }
+        StandBlocked = false;
+        if (!value) {
+            // Comprueba la zona adicional que ocuparia la parte alta del cuerpo al levantarse.
+            float radius = Mathf.Min(body.radius * .9f, crouchHeight * .45f);
+            Vector3 from = transform.position + Vector3.up * (crouchHeight - radius);
+            Vector3 to = transform.position + Vector3.up * (standHeight - radius);
+            int count = Physics.OverlapCapsuleNonAlloc(from, to, radius, standHits,
+                Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+            // Si se llena el bufer, no se puede garantizar que no haya obstaculos.
+            StandBlocked = count == standHits.Length;
+            for (int i = 0; i < count; i++) {
+                if (!standHits[i].transform.IsChildOf(transform)) StandBlocked = true;
+                standHits[i] = null;
+            }
+            if (StandBlocked) return;
+        }
         Crouched = value;
         body.height = value ? crouchHeight : standHeight;
         body.center = Vector3.up * body.height / 2;

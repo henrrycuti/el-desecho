@@ -47,7 +47,120 @@ public sealed class ObjectiveManager : MonoBehaviour {
     public int Progress { get; private set; }
     public ObjectiveStep Current => Index < steps.Count ? steps[Index] : null;
     public int GpsIndex { get; private set; }
-    public Transform GpsTarget => Current != null && GpsIndex < Current.gpsRoute.Length ? Current.gpsRoute[GpsIndex] : null;
+    public Transform GpsTarget => Current != null && GpsIndex < Current.gpsRoute.Length
+        ? Current.gpsRoute[GpsIndex] : Current != null ? gpsFallback : null;
+    public string GpsDestination => Current?.completeOn switch {
+        "marcas" or "camara" or "puerta-vista" or "puerta-laboratorio" => "LAB03",
+        "callejon" or "tapa" or "bajar" => "ACCESO",
+        "salida" => "MANTENIMIENTO",
+        "conducto" => "CONDUCTO",
+        "puerta-reforzada" or "puerta-pesada" or "puerta" => "COMPUERTA",
+        "tramo2" or "tramo3" or "tramo4" or "final" => "SALIDA",
+        "vigilancia" => "VIGILANCIA",
+        "sector-seco" => "SECTOR SECO",
+        "sector-vapor" => "SECTOR VAPOR",
+        "plano" => "PLANO",
+        "suministros" => "SUMINISTROS",
+        _ => "OBJETIVO"
+    };
+    Transform gpsFallback;
+
+    GpsCorridorRoute gpsNavigation;
+    bool gpsInitialized, guideKnown, hasGuide;
+    Transform gpsLeg, gpsDoor;
+    Transform[] labApproaches;
+    Vector3 guideFrom, guidePoint;
+    float guideLength, guideAt, futureLabLength = -1f;
+
+    Transform FindGpsTrigger(string id) {
+        foreach(var root in gameObject.scene.GetRootGameObjects())
+            foreach(var trigger in root.GetComponentsInChildren<StoryTrigger>(true))
+                if(trigger.eventId==id) return trigger.transform;
+        return null;
+    }
+
+    void PrepareGps(ObjectiveStep step) {
+        guideKnown=false;
+        futureLabLength=-1f;
+        gpsLeg=null;
+        if(step==null) return;
+        if(!gpsInitialized) {
+            gpsInitialized=true;
+            gpsNavigation=GpsCorridorRoute.For(gameObject.scene);
+            if(gameObject.scene.name=="P1_Alcantarilla") {
+                labApproaches=new[]{FindGpsTrigger("marcas"),FindGpsTrigger("camara"),FindGpsTrigger("puerta-vista")};
+                foreach(var s in steps) if(s.completeOn=="puerta-laboratorio") { gpsDoor=s.marker; break; }
+            }
+        }
+        if(gpsNavigation==null) return;
+        int labLeg=LabLeg(step.completeOn);
+        gpsLeg=labApproaches!=null && labLeg>=0 ? labApproaches[labLeg] : null;
+        // Follow the duct through to its trigger, rather than point back to the entrance after crawling inside.
+        if(step.completeOn=="conducto") gpsLeg=FindGpsTrigger("conducto");
+        if(!gpsLeg) gpsLeg=step.marker ? step.marker :
+            (step.gpsRoute.Length>0 ? step.gpsRoute[step.gpsRoute.Length-1] : gpsFallback);
+    }
+
+    static int LabLeg(string step)=>step switch {"marcas"=>0,"camara"=>1,"puerta-vista"=>2,_=>-1};
+
+    // The radar points to a physically reachable bend, not a transform beyond a wall.
+    public bool TryGetGpsGuide(Vector3 from,out Vector3 target,out float distance) {
+        target=default; distance=0f;
+        if(Current==null || !GpsTarget) return false;
+        if(gpsNavigation==null) {
+            if(!GpsTarget) return false;
+            target=GpsTarget.position;
+            distance=GpsDistance(from);
+            return true;
+        }
+        if(!gpsLeg) return false;
+        if(!Application.isPlaying) Physics.SyncTransforms();
+        var moved=from-guideFrom; moved.y=0f;
+        float elapsed=Time.unscaledTime-guideAt;
+        if(!Application.isPlaying || !guideKnown || elapsed>=.6f || (elapsed>=.20f && moved.sqrMagnitude>=.16f)) {
+            guideKnown=true;
+            guideAt=Time.unscaledTime;
+            guideFrom=from;
+            hasGuide=gpsNavigation.Find(from,gpsLeg,out guidePoint,out guideLength);
+            int leg=LabLeg(Current.completeOn);
+            if(hasGuide && labApproaches!=null && leg>=0 && gpsDoor) {
+                if(futureLabLength<0f) {
+                    futureLabLength=0f;
+                    var stop=gpsLeg;
+                    for(int i=leg+1;i<=labApproaches.Length;i++) {
+                        var later=i<labApproaches.Length ? labApproaches[i] : gpsDoor;
+                        if(!later || !gpsNavigation.Find(stop.position,later,out _,out float meters)) continue;
+                        futureLabLength+=meters;
+                        stop=later;
+                    }
+                }
+                guideLength+=futureLabLength;
+            }
+        }
+        target=guidePoint;
+        distance=guideLength;
+        return hasGuide;
+    }
+
+
+
+    Transform GpsFallback(ObjectiveStep step) {
+        // The route is guidance only. It never completes a step or opens a door.
+        switch (step.completeOn) {
+            case "callejon": case "tapa": case "bajar": case "puerta-laboratorio":
+            case "salida": case "plano": case "conducto": case "vigilancia": case "suministros":
+            case "puerta-reforzada": case "sector-seco": case "sector-vapor": case "puerta-pesada":
+            case "puerta": case "tramo2": case "tramo3": case "tramo4": case "final":
+                if (step.marker != null) return step.marker;
+                var id = step.completeOn == "final" ? "salida" : step.completeOn;
+                foreach (var trigger in FindObjectsByType<StoryTrigger>(FindObjectsSortMode.None))
+                    if (trigger.eventId == id) return trigger.transform;
+                foreach (var action in FindObjectsByType<Interactable>(FindObjectsSortMode.None))
+                    if (action.eventId == id) return action.transform;
+                break;
+        }
+        return null;
+    }
     public string Subtitle => queue.Count > 0 ? queue[0].text : null;
     public bool InDialogue => queue.Count > 0 && queue[0].blocking;
     public bool DialoguePending => queue.Exists(l => l.blocking);
@@ -96,14 +209,21 @@ public sealed class ObjectiveManager : MonoBehaviour {
         if (queue.Count > 0) lineUntil = Time.time + LineTime(queue[0].text);
     }
 
-    static float LineTime(string text) => Mathf.Max(3.5f, text.Length * .07f);
+    static float LineTime(string text) {
+        float intended = Mathf.Max(3.5f, text.Length * .07f);
+        var clip = ProtagonistNarrationClips.Load(text);
+        return clip ? Mathf.Max(intended, clip.length + .15f) : intended;
+    }
 
     void Begin(int index) {
         Index = index;
         Progress = 0;
         GpsIndex = 0;
+        gpsFallback = null;
         var step = Current;
-        if (step == null) return;
+        if (step == null) { PrepareGps(null); return; }
+        gpsFallback = step.gpsRoute.Length == 0 ? GpsFallback(step) : null;
+        PrepareGps(step);
         ObjectiveShownAt = Time.time;
         // Un dialogo importante empieza ya: las frases sueltas que quedaban pendientes se descartan.
         if (step.dialogue) queue.RemoveAll(l => !l.blocking);
@@ -149,7 +269,8 @@ public sealed class ObjectiveManager : MonoBehaviour {
         if (player != null && target != null && GpsIndex < Current.gpsRoute.Length - 1) {
             var flat = target.position - player.transform.position;
             flat.y = 0;
-            if (flat.magnitude < gpsArrival) GpsIndex++;
+            // Advance at the bend, not several metres before it across the wall.
+            if (flat.sqrMagnitude <= Mathf.Min(gpsArrival, 1.45f) * Mathf.Min(gpsArrival, 1.45f)) GpsIndex++;
         }
     }
 
