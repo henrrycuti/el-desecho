@@ -29,7 +29,7 @@ public sealed class WallKnocks : MonoBehaviour {
         player.Shake(.15f);
         if (!said) {
             said = true;
-            ObjectiveManager.Instance?.Say("Golpes detras de las paredes. Algo lo seguia por los conductos.");
+            ObjectiveManager.Instance?.Say("Oigo golpes tras las paredes. Algo me sigue por los conductos.");
         }
     }
 }
